@@ -3,6 +3,7 @@ mod client;
 mod daemon;
 mod error;
 mod protocol;
+mod replay;
 mod session;
 mod terminal;
 
@@ -86,23 +87,37 @@ fn resolve_program(program: &str) -> Result<PathBuf> {
     anyhow::bail!("command not found: {}", program);
 }
 
+/// `connect`'s exit status when another client attached to the session.
+const EXIT_DISPLACED: i32 = 3;
+
 fn main() {
-    if let Err(err) = run() {
-        eprintln!("error: {}", err);
-        for cause in err.chain().skip(1) {
-            eprintln!("  caused by: {}", cause);
+    match run() {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(err) => {
+            eprintln!("error: {}", err);
+            for cause in err.chain().skip(1) {
+                eprintln!("  caused by: {}", cause);
+            }
+            std::process::exit(1);
         }
-        std::process::exit(1);
     }
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<i32> {
     let cli = cli::parse();
+    if let Some(Commands::Connect { name, command }) = cli.command {
+        return cmd_connect(&name, command);
+    }
+    run_command(cli).map(|()| 0)
+}
 
+fn run_command(cli: cli::Cli) -> Result<()> {
     match cli.command {
         Some(Commands::Run { name, command }) => cmd_run(name, command),
         Some(Commands::Shell { name }) => cmd_shell(name),
         Some(Commands::Attach { session }) => cmd_attach(&session),
+        Some(Commands::Connect { .. }) => unreachable!("run() handles connect"),
         Some(Commands::List) => cmd_list(),
         Some(Commands::Kill { session }) => cmd_kill(&session),
         Some(Commands::Start { name, command }) => cmd_start(name, command),
@@ -175,6 +190,54 @@ fn cmd_attach(session_query: &str) -> Result<()> {
     client::attach(&session)?;
 
     Ok(())
+}
+
+/// Attach a managed terminal to the session called NAME, starting it if need be.
+fn cmd_connect(name: &str, command: Vec<String>) -> Result<i32> {
+    check_nested()?;
+    if name.is_empty() || name.starts_with('.') || name.contains('/') {
+        anyhow::bail!("'{}' can't be a session name", name);
+    }
+
+    // Terminals reconnecting to one name at once must not each start it.
+    let starting = session::lock(name)?;
+
+    // Exactly this name: a prefix could mean another session once this one has ended.
+    let running = session::list_sessions()?
+        .into_iter()
+        .find(|s| s.name == name);
+    let attached = match &running {
+        Some(s) => client::connect(s)?,
+        None => None,
+    };
+    let ended = match (running, attached) {
+        (Some(session), Some(stream)) => {
+            starting.release();
+            client::attach_as(&session, stream, client::Mode::Managed)?
+        }
+        (stale, _) => {
+            if stale.is_some() {
+                session::remove_session(name)?;
+            }
+            let command = if command.is_empty() {
+                vec![detect_shell(), "-l".to_string()]
+            } else {
+                command
+            };
+            resolve_program(&command[0])?;
+            let session = client::start(name, &command)?;
+            let Some(stream) = client::connect(&session)? else {
+                anyhow::bail!("session '{}' ended as it started", name);
+            };
+            starting.release();
+            client::attach_as(&session, stream, client::Mode::ManagedNew)?
+        }
+    };
+
+    Ok(match ended {
+        client::Ended::Displaced => EXIT_DISPLACED,
+        client::Ended::Over | client::Ended::Detached => 0,
+    })
 }
 
 fn cmd_list() -> Result<()> {

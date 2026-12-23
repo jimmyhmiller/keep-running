@@ -61,6 +61,15 @@ Ctrl+a Ctrl+a   send a literal Ctrl+a
 
 If you don't name a session, it gets a random one like `fuzzy-penguin` or `quiet-otter`. Any unique prefix attaches it.
 
+### Terminals that reconnect
+
+```sh
+ssh -t HOST keep-running connect dev         # attach to `dev`, starting your shell in it if needed
+ssh -t HOST keep-running connect dev -- htop # ...or a command
+```
+
+`connect` is for a program that keeps a terminal attached and runs it again when the connection drops. The name is exact, never a prefix. Every key goes to the session, Ctrl+a included. The session's history replaces what the terminal showed, without its bells, notifications, clipboard writes and terminal queries. The exit code says what to do next: 0, the session is over; 3, another client took it; anything else, it could not attach.
+
 ## Shell completions
 
 ```sh

@@ -139,6 +139,187 @@ fn ctrl_a_ctrl_a_passes_through_literal_byte() {
     }
 }
 
+fn count(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+const PATIENCE: Duration = Duration::from_secs(10);
+
+#[test]
+fn connect_starts_a_session_then_attaches_to_the_same_one() {
+    let mut first = PtySession::connect(
+        &binary_path(),
+        &["sh", "-c", "printf 'start\\007\\033[c'; exec cat"],
+    )
+    .expect("spawn");
+    first.wait_for("start", PATIENCE).expect("output");
+    let pid = first.daemon_pid().expect("daemon pid");
+    first.write(b"typed-before\n").expect("write");
+    first.wait_for("typed-before", PATIENCE).expect("echo");
+    first.hang_up();
+    assert!(pid_alive(pid), "the session outlives its connection");
+
+    let mut second = first
+        .connect_again(&binary_path(), &["sh", "-c", "echo not-this"])
+        .expect("spawn");
+    second.wait_for("typed-before", PATIENCE).expect("history");
+    assert_eq!(second.daemon_pid(), Some(pid), "the same session");
+    second.write(b"typed-after\n").expect("write");
+    second
+        .wait_for("typed-after", PATIENCE)
+        .expect("still alive");
+
+    let out = second.output();
+    assert!(out.starts_with(b"\x1b[3J\x1bc"), "history starts afresh");
+    assert_eq!(count(&out, b"not-this"), 0);
+    assert_eq!(count(&out, b"\x07"), 0, "old bells stay silent");
+    assert_eq!(count(&out, b"\x1b[c"), 0, "old questions stay unasked");
+    assert_eq!(count(&out, b"attached to"), 0, "no banner");
+    // A question asked live still reaches the terminal.
+    assert_eq!(count(&first.output(), b"\x1b[c"), 1);
+}
+
+#[test]
+fn connect_passes_ctrl_a_through() {
+    let mut session = PtySession::connect(&binary_path(), &["cat", "-v"]).expect("spawn");
+    // Not a detach: both keys reach the program.
+    std::thread::sleep(Duration::from_millis(500));
+    session.write(b"\x01d\n").expect("write");
+    session.wait_for("^Ad", PATIENCE).expect("both keys");
+}
+
+#[test]
+fn connect_says_when_the_session_ended_and_when_it_was_taken() {
+    let mut first =
+        PtySession::connect(&binary_path(), &["sh", "-c", "echo ready; exec cat"]).expect("spawn");
+    first.wait_for("ready", PATIENCE).expect("started");
+    first.write(b"one\n").expect("write");
+    first.wait_for("one", PATIENCE).expect("echo");
+
+    let mut second = first
+        .connect_again(&binary_path(), &["cat"])
+        .expect("spawn");
+    second.wait_for("one", PATIENCE).expect("history");
+    let status = first.wait_exit(PATIENCE).expect("the first client stops");
+    assert_eq!(status.code(), Some(3), "taken by another client");
+
+    second.write(b"\x04").expect("end of file ends cat");
+    let status = second.wait_exit(PATIENCE).expect("the session ended");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn connect_replaces_a_session_that_did_not_survive_a_reboot() {
+    let mut first =
+        PtySession::connect(&binary_path(), &["sh", "-c", "echo ready; exec cat"]).expect("spawn");
+    first.wait_for("ready", PATIENCE).expect("started");
+    first.write(b"old\n").expect("write");
+    first.wait_for("old", PATIENCE).expect("echo");
+    let pid = first.daemon_pid().expect("daemon pid");
+    // A reboot leaves the record, no socket, and a pid something else may have.
+    let record = std::fs::read_to_string(first.session_file()).expect("record");
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let _ = first.wait_exit(PATIENCE);
+    std::fs::write(
+        first.session_file(),
+        record.replace(&pid.to_string(), &std::process::id().to_string()),
+    )
+    .expect("write record");
+    let _ = std::fs::remove_file(first.socket_file());
+
+    let second = first
+        .connect_again(&binary_path(), &["sh", "-c", "echo fresh; exec cat"])
+        .expect("spawn");
+    second.wait_for("fresh", PATIENCE).expect("a new session");
+}
+
+#[test]
+fn connecting_twice_at_once_starts_one_session() {
+    let command = ["sh", "-c", "echo pid-$$-; exec cat"];
+    let first = PtySession::connect(&binary_path(), &command).expect("spawn");
+    let second = first
+        .connect_again(&binary_path(), &command)
+        .expect("spawn");
+    first.wait_for("pid-", PATIENCE).expect("started");
+    second.wait_for("pid-", PATIENCE).expect("attached");
+    let pid = |session: &PtySession| {
+        let text = String::from_utf8_lossy(&session.output()).into_owned();
+        let from = text.find("pid-").unwrap() + 4;
+        text[from..].split('-').next().unwrap().to_string()
+    };
+    assert_eq!(pid(&first), pid(&second));
+}
+
+#[test]
+fn a_large_paste_arrives_whole() {
+    // The program starts reading late, so the paste overruns the pty's own buffer.
+    let mut session = PtySession::connect(
+        &binary_path(),
+        &[
+            "sh",
+            "-c",
+            "stty raw -echo; echo ready; sleep 1; head -c 200000 | cksum",
+        ],
+    )
+    .expect("spawn");
+    session.wait_for("ready", PATIENCE).expect("ready");
+    let paste: Vec<u8> = (0..200_000u32).map(|i| b'a' + (i % 23) as u8).collect();
+    let expected = {
+        use std::io::Write;
+        let mut child = std::process::Command::new("cksum")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("cksum");
+        child.stdin.take().unwrap().write_all(&paste).unwrap();
+        let out = child.wait_with_output().unwrap().stdout;
+        String::from_utf8(out).unwrap().trim().to_string()
+    };
+    session.write(&paste).expect("paste");
+    session.wait_for(&expected, PATIENCE).expect("every byte");
+}
+
+#[test]
+fn output_during_a_replay_arrives_once_and_in_order() {
+    let mut first = PtySession::connect(
+        &binary_path(),
+        &[
+            "sh",
+            "-c",
+            "i=0; while [ $i -lt 60000 ]; do echo line-$i; i=$((i+1)); done; echo finished; exec cat",
+        ],
+    )
+    .expect("spawn");
+    first.wait_for("line-15000\r", PATIENCE).expect("output");
+    first.hang_up();
+    let second = first
+        .connect_again(&binary_path(), &["cat"])
+        .expect("spawn");
+    second
+        .wait_for("finished", Duration::from_secs(60))
+        .expect("all of it");
+    let text = String::from_utf8_lossy(&second.output()).into_owned();
+    let mut last = None;
+    for line in text.lines().skip(1) {
+        // macOS writes a newline's \r twice when the pty fills up between it and the \n.
+        let Some(n) = line
+            .trim_end_matches('\r')
+            .strip_prefix("line-")
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if let Some(last) = last {
+            assert_eq!(n, last + 1, "line-{n} followed line-{last}");
+        }
+        last = Some(n);
+    }
+    assert_eq!(last, Some(59_999));
+}
+
 fn pid_alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }

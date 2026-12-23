@@ -61,6 +61,24 @@ pub enum Commands {
         session: String,
     },
 
+    /// Attach to a session, starting it if it isn't running (for terminals that reconnect)
+    ///
+    /// For a program that keeps a terminal attached, such as
+    /// `ssh -t HOST keep-running connect NAME` run again whenever the connection drops.
+    /// Every key goes to the session, Ctrl+a included. The session's history replaces
+    /// what the terminal showed, without its bells, notifications, clipboard writes and
+    /// terminal queries.
+    ///
+    /// Exits 0 when the session ends, and 3 when another client attached to it.
+    #[command(trailing_var_arg = true)]
+    Connect {
+        /// Session name, matched exactly
+        name: String,
+
+        /// Command to start the session with (default: a login shell)
+        command: Vec<String>,
+    },
+
     /// List all running sessions
     #[command(alias = "ls")]
     List,

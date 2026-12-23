@@ -5,5 +5,6 @@ pub mod client;
 pub mod daemon;
 pub mod error;
 pub mod protocol;
+pub mod replay;
 pub mod session;
 pub mod terminal;

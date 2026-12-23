@@ -14,7 +14,7 @@ static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub struct PtySession {
     /// Kept so the temp dirs survive for the lifetime of the session.
-    _temp_dir: TempDir,
+    temp_dir: Arc<TempDir>,
     session_dir: PathBuf,
     session_name: String,
     child: Option<Box<dyn Child + Send + Sync>>,
@@ -26,14 +26,49 @@ pub struct PtySession {
 
 impl PtySession {
     pub fn spawn(binary: &str, args: &[&str]) -> Result<Self, String> {
+        let counter = SESSION_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let session_name = format!("pty-test-{}-{}", std::process::id(), counter);
+        // We always inject `--name <session_name>` after the first arg
+        // (which is expected to be the subcommand, e.g. `run`).
+        let mut full = vec![args[0], "--name", session_name.as_str()];
+        full.extend_from_slice(&args[1..]);
         let temp_dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+        Self::spawn_in(Arc::new(temp_dir), binary, &full, &session_name)
+    }
+
+    /// `keep-running connect` to a new session of its own, running COMMAND.
+    pub fn connect(binary: &str, command: &[&str]) -> Result<Self, String> {
+        let counter = SESSION_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let session_name = format!("pty-test-{}-{}", std::process::id(), counter);
+        let temp_dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+        let mut args = vec!["connect", session_name.as_str(), "--"];
+        args.extend_from_slice(command);
+        Self::spawn_in(Arc::new(temp_dir), binary, &args, &session_name)
+    }
+
+    /// Run `connect` again for this session, in a second terminal.
+    pub fn connect_again(&self, binary: &str, command: &[&str]) -> Result<Self, String> {
+        let mut args = vec!["connect", self.session_name.as_str(), "--"];
+        args.extend_from_slice(command);
+        Self::spawn_in(
+            Arc::clone(&self.temp_dir),
+            binary,
+            &args,
+            &self.session_name,
+        )
+    }
+
+    fn spawn_in(
+        temp_dir: Arc<TempDir>,
+        binary: &str,
+        args: &[&str],
+        session_name: &str,
+    ) -> Result<Self, String> {
+        let session_name = session_name.to_string();
         let session_dir = temp_dir.path().join("sessions");
         let socket_dir = temp_dir.path().join("sockets");
         std::fs::create_dir_all(&session_dir).map_err(|e| format!("mkdir sessions: {e}"))?;
         std::fs::create_dir_all(&socket_dir).map_err(|e| format!("mkdir sockets: {e}"))?;
-
-        let counter = SESSION_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let session_name = format!("pty-test-{}-{}", std::process::id(), counter);
 
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -46,17 +81,7 @@ impl PtySession {
             .map_err(|e| format!("openpty: {e}"))?;
 
         let mut cmd = CommandBuilder::new(binary);
-        // We always inject `--name <session_name>` after the first arg
-        // (which is expected to be the subcommand, e.g. `run`).
-        let mut injected = false;
-        for arg in args {
-            cmd.arg(arg);
-            if !injected {
-                cmd.arg("--name");
-                cmd.arg(&session_name);
-                injected = true;
-            }
-        }
+        cmd.args(args);
         cmd.env("KEEP_RUNNING_SESSION_DIR", &session_dir);
         cmd.env("KEEP_RUNNING_SOCKET_DIR", &socket_dir);
         cmd.env("TERM", "xterm-256color");
@@ -99,7 +124,7 @@ impl PtySession {
         });
 
         Ok(Self {
-            _temp_dir: temp_dir,
+            temp_dir,
             session_dir,
             session_name,
             child: Some(child),
@@ -116,6 +141,31 @@ impl PtySession {
             .map_err(|e| format!("write: {e}"))?;
         self.writer.flush().map_err(|e| format!("flush: {e}"))?;
         Ok(())
+    }
+
+    /// Hang the terminal up, as a dropped ssh connection does.
+    pub fn hang_up(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Everything the terminal has been sent.
+    pub fn output(&self) -> Vec<u8> {
+        self.output.lock().unwrap().clone()
+    }
+
+    /// Where this session's daemon records it.
+    pub fn session_file(&self) -> PathBuf {
+        self.session_dir.join(format!("{}.json", self.session_name))
+    }
+
+    pub fn socket_file(&self) -> PathBuf {
+        self.temp_dir
+            .path()
+            .join("sockets")
+            .join(format!("{}.sock", self.session_name))
     }
 
     pub fn wait_for(&self, needle: &str, timeout: Duration) -> Result<(), String> {

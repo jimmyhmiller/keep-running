@@ -1,4 +1,4 @@
-use crate::protocol::{decode_message, encode_message, ClientMessage, DaemonMessage};
+use crate::protocol::{decode_message, encode_message, ClientMessage, DaemonMessage, Wire};
 use crate::session::{self, SessionInfo};
 use anyhow::{Context, Result};
 use nix::pty::{openpty, OpenptyResult, Winsize};
@@ -15,6 +15,24 @@ const MAX_BUFFER_SIZE: usize = 5 * 1024 * 1024; // 5MB scrollback history
 /// When send_buf exceeds this, stop queuing new live output (client can't keep up).
 /// The data is still saved in the history buffer for replay on reattach.
 const MAX_SEND_BUF: usize = 4 * 1024 * 1024; // 4MB
+/// With this much input waiting for the program, stop reading more from the client.
+const MAX_INPUT: usize = 1024 * 1024; // 1MB
+
+/// What to add to the program's environment so that it knows it has a terminal.
+///
+/// A session started without one, by a script or by `ssh HOST keep-running run`, inherits no
+/// TERM, or `dumb`. The program would then print plain text for as long as it runs, whatever
+/// attaches later, though the PTY it is given shows color on any terminal in use today.
+fn terminal_env(term: Option<&str>, colorterm: Option<&str>) -> Vec<(&'static str, &'static str)> {
+    if !matches!(term, None | Some("" | "dumb")) {
+        return Vec::new();
+    }
+    let mut vars = vec![("TERM", "xterm-256color")];
+    if matches!(colorterm, None | Some("")) {
+        vars.push(("COLORTERM", "truecolor"));
+    }
+    vars
+}
 
 /// Shared state for the daemon
 struct DaemonState {
@@ -36,6 +54,8 @@ struct DaemonState {
     /// Replay cursor: how far into `buffer` we've sent for the current replay.
     /// None means no replay in progress.
     replay_offset: Option<usize>,
+    /// The client's input the PTY has not taken yet.
+    input: Vec<u8>,
 }
 
 impl DaemonState {
@@ -49,6 +69,7 @@ impl DaemonState {
             exit_code: None,
             master_fd,
             replay_offset: None,
+            input: Vec::new(),
         }
     }
 
@@ -105,6 +126,12 @@ impl DaemonState {
         // Always buffer output for session history
         self.buffer_data(data);
 
+        // A replay sends the buffer to its end, which now includes this. Sending it
+        // here too would show it twice, and out of order.
+        if self.replay_offset.is_some() {
+            return;
+        }
+
         // Only queue for client if send_buf isn't backed up
         if self.send_buf.len() <= MAX_SEND_BUF {
             let msg = DaemonMessage::Output(data.to_vec());
@@ -114,10 +141,14 @@ impl DaemonState {
 
     fn buffer_data(&mut self, data: &[u8]) {
         self.buffer.extend_from_slice(data);
-        // Trim if too large (drop oldest)
-        if self.buffer.len() > MAX_BUFFER_SIZE {
+        // Trim if too large (drop oldest). Not on every read: each trim moves the whole
+        // buffer.
+        if self.buffer.len() > MAX_BUFFER_SIZE + MAX_BUFFER_SIZE / 8 {
             let trim = self.buffer.len() - MAX_BUFFER_SIZE;
             self.buffer.drain(0..trim);
+            if let Some(offset) = self.replay_offset {
+                self.replay_offset = Some(offset.saturating_sub(trim));
+            }
         }
     }
 
@@ -176,6 +207,29 @@ impl DaemonState {
             }
         }
         self.replay_offset = Some(pos);
+    }
+
+    /// Write queued input to the PTY, which takes only so much until the program reads.
+    fn flush_input(&mut self) {
+        while !self.input.is_empty() {
+            let n = unsafe {
+                libc::write(
+                    self.master_fd,
+                    self.input.as_ptr() as *const libc::c_void,
+                    self.input.len(),
+                )
+            };
+            if n > 0 {
+                self.input.drain(0..n as usize);
+                continue;
+            }
+            match std::io::Error::last_os_error().kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock => return,
+                // The program is gone, and nothing will read this.
+                _ => self.input.clear(),
+            }
+        }
     }
 
     /// Resize the PTY
@@ -281,6 +335,10 @@ fn spawn_in_pty(command: &[String], cols: u16, rows: u16) -> Result<(i32, Pid)> 
         let err = Command::new(program)
             .args(args)
             .env("KEEP_RUNNING", "1")
+            .envs(terminal_env(
+                std::env::var("TERM").ok().as_deref(),
+                std::env::var("COLORTERM").ok().as_deref(),
+            ))
             .exec();
         eprintln!("Failed to exec '{}': {}", program, err);
         std::process::exit(1);
@@ -320,6 +378,7 @@ pub fn run_daemon(name: String, command: Vec<String>) -> Result<()> {
         pid: std::process::id(),
         created_at: session::timestamp(),
         socket_path: socket_path.to_string_lossy().to_string(),
+        wire: Some(Wire::Bincode),
     };
     session::save_session(&info)?;
 
@@ -430,7 +489,11 @@ pub fn run_daemon(name: String, command: Vec<String>) -> Result<()> {
         };
         pollfds.push(libc::pollfd {
             fd: master_pollfd,
-            events: libc::POLLIN,
+            events: if state.input.is_empty() {
+                libc::POLLIN
+            } else {
+                libc::POLLIN | libc::POLLOUT
+            },
             revents: 0,
         });
 
@@ -443,7 +506,11 @@ pub fn run_daemon(name: String, command: Vec<String>) -> Result<()> {
 
         // Poll client if connected
         let client_poll_idx = if let Some(ref client) = state.client {
-            let mut events = libc::POLLIN;
+            let mut events = if state.input.len() < MAX_INPUT {
+                libc::POLLIN
+            } else {
+                0
+            };
             if !state.send_buf.is_empty() {
                 events |= libc::POLLOUT;
             }
@@ -493,6 +560,8 @@ pub fn run_daemon(name: String, command: Vec<String>) -> Result<()> {
                 stream.set_nonblocking(true).ok();
                 state.client = Some(stream);
                 state.send_buf.clear();
+                // A replay to the last client must not run on into this one.
+                state.replay_offset = None;
                 client_msg_buf.clear();
                 exit_notified = false;
                 exit_notified_at = None;
@@ -622,13 +691,9 @@ pub fn run_daemon(name: String, command: Vec<String>) -> Result<()> {
                                                         Some(std::time::Instant::now());
                                                 }
                                             }
-                                            ClientMessage::Input(data) => unsafe {
-                                                libc::write(
-                                                    master_fd,
-                                                    data.as_ptr() as *const libc::c_void,
-                                                    data.len(),
-                                                );
-                                            },
+                                            ClientMessage::Input(data) => {
+                                                state.input.extend_from_slice(&data);
+                                            }
                                             ClientMessage::Resize { cols, rows } => {
                                                 resize_request = Some((cols, rows));
                                             }
@@ -653,6 +718,8 @@ pub fn run_daemon(name: String, command: Vec<String>) -> Result<()> {
                 }
             }
         }
+
+        state.flush_input();
 
         // Handle resize outside of borrow
         if let Some((cols, rows)) = resize_request {
@@ -760,4 +827,23 @@ pub fn start_daemon(name: String, command: Vec<String>) -> Result<()> {
     std::thread::sleep(Duration::from_millis(200));
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminal_env;
+
+    #[test]
+    fn a_program_started_without_a_terminal_still_gets_color() {
+        let both = vec![("TERM", "xterm-256color"), ("COLORTERM", "truecolor")];
+        assert_eq!(terminal_env(None, None), both);
+        assert_eq!(terminal_env(Some(""), None), both);
+        assert_eq!(terminal_env(Some("dumb"), None), both);
+        assert_eq!(terminal_env(None, Some("24bit")), both[..1]);
+    }
+
+    #[test]
+    fn a_real_terminal_is_left_as_it_is() {
+        assert!(terminal_env(Some("xterm-ghostty"), None).is_empty());
+    }
 }

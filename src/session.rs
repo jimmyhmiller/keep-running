@@ -1,7 +1,9 @@
+use crate::protocol::Wire;
 use anyhow::{Context, Result};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -25,6 +27,9 @@ pub struct SessionInfo {
     pub pid: u32,
     pub created_at: u64,
     pub socket_path: String,
+    /// What the daemon speaks. Older daemons did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<Wire>,
 }
 
 /// Get the directory for session metadata
@@ -96,6 +101,39 @@ pub fn save_session(info: &SessionInfo) -> Result<()> {
     let json = serde_json::to_string_pretty(info)?;
     fs::write(&path, json)?;
     Ok(())
+}
+
+/// Held while finding or starting the session of one name.
+pub struct NameLock(fs::File);
+
+impl NameLock {
+    pub fn release(self) {}
+}
+
+impl Drop for NameLock {
+    /// Unlocked by name rather than by closing the file: a daemon started meanwhile
+    /// inherited it, and would hold the lock for as long as it runs.
+    fn drop(&mut self) {
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// Wait to be the only one finding or starting session NAME.
+pub fn lock(name: &str) -> Result<NameLock> {
+    let path = sockets_dir()?.join(format!("{}.lock", name));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("Could not open {}", path.display()))?;
+    while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err).with_context(|| format!("Could not lock {}", path.display()));
+        }
+    }
+    Ok(NameLock(file))
 }
 
 /// Load session info from disk

@@ -1,4 +1,5 @@
-use crate::protocol::{decode_message, encode_message, ClientMessage, DaemonMessage};
+use crate::protocol::{decode_message, encode_for, ClientMessage, DaemonMessage, Wire};
+use crate::replay::ReplayFilter;
 use crate::session::{self, SessionInfo};
 use crate::terminal::{self, status, status_dim, RawModeGuard};
 use anyhow::{Context, Result};
@@ -27,17 +28,90 @@ fn exit_raw(guard: RawModeGuard) {
     eprintln!();
 }
 
+/// How an attached client treats the terminal it runs in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    /// A person attached by hand: banners, and Ctrl+a to detach or kill.
+    Interactive,
+    /// A program keeps this terminal attached and reattaches after a lost connection.
+    /// Every key goes to the session, nothing is printed around its output, and the
+    /// history replaces what the terminal showed instead of repeating its bells and
+    /// questions.
+    Managed,
+    /// `Managed`, for a session just started: what it printed before this client could
+    /// attach is not history, so it is shown as it is, below what the terminal has.
+    ManagedNew,
+}
+
+/// Why an attached client stopped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ended {
+    /// The person detached, or this terminal went away.
+    Detached,
+    /// The session is over.
+    Over,
+    /// Another client attached. The session runs on, there.
+    Displaced,
+}
+
+/// Clears the scrollback and resets every mode, so the history starts on a terminal as
+/// new as the one the session started on.
+const FRESH_TERMINAL: &[u8] = b"\x1b[3J\x1bc";
+
+/// Undoes what a full-screen program may have left set when its connection was lost, but
+/// keeps the scrollback: the main screen, no mouse, focus or paste reports, plain keys, a
+/// visible cursor and a soft reset.
+const USABLE_TERMINAL: &[u8] = b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\
+\x1b[?1006l\x1b[?2004l\x1b[=0;1u\x1b[>4;0m\x1b[!p\x1b[?25h";
+
+/// After the daemon hung up without saying why: whether it is still running, so that
+/// another client must have taken its place.
+fn displaced(session: &SessionInfo) -> bool {
+    // A daemon being killed closes its socket slightly before it is gone.
+    std::thread::sleep(Duration::from_millis(200));
+    matches!(session::list_sessions(), Ok(sessions)
+        if sessions.iter().any(|s| s.name == session.name && s.pid == session.pid))
+}
+
 /// Connect to a session and run the interactive client
 pub fn attach(session: &SessionInfo) -> Result<()> {
-    // Check if we have a terminal
-    if !io::stdin().is_tty() {
-        anyhow::bail!("stdin is not a terminal - cannot attach to session");
+    let stream = connect(session)?.context("Failed to connect to session daemon")?;
+    attach_as(session, stream, Mode::Interactive).map(|_| ())
+}
+
+/// Connect to a session's daemon, or None if nothing answers there. A session left from
+/// before a reboot can name a process that now belongs to something else, so only this
+/// shows that it is running.
+pub fn connect(session: &SessionInfo) -> Result<Option<UnixStream>> {
+    match UnixStream::connect(session::socket_path(&session.name)?) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e).context("Failed to connect to session daemon"),
     }
+}
 
-    let socket_path = session::socket_path(&session.name)?;
-    let mut stream =
-        UnixStream::connect(&socket_path).context("Failed to connect to session daemon")?;
+/// Attach on STREAM: the stream to go on with, what the daemon speaks, and what it has
+/// sent beyond its confirmation. A daemon that didn't record what it speaks hangs up on
+/// a message it can't read, so the older encoding is tried first and then the newer.
+fn handshake(session: &SessionInfo, stream: UnixStream) -> Result<(UnixStream, Wire, Vec<u8>)> {
+    if let Some(wire) = session.wire {
+        return greet(stream, wire);
+    }
+    greet(stream, Wire::Json).or_else(|_| {
+        let stream = connect(session)?.context("Failed to connect to session daemon")?;
+        greet(stream, Wire::Bincode)
+    })
+}
 
+/// Send Attach in one encoding and wait for the daemon's confirmation.
+fn greet(mut stream: UnixStream, wire: Wire) -> Result<(UnixStream, Wire, Vec<u8>)> {
     // Set read timeout for handshake
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_nonblocking(false)?;
@@ -47,7 +121,7 @@ pub fn attach(session: &SessionInfo) -> Result<()> {
 
     // Send attach message
     let msg = ClientMessage::Attach { cols, rows };
-    let encoded = encode_message(&msg)?;
+    let encoded = encode_for(wire, &msg)?;
     stream.write_all(&encoded)?;
 
     // Wait for attached confirmation (blocking with timeout)
@@ -79,20 +153,44 @@ pub fn attach(session: &SessionInfo) -> Result<()> {
         }
     }
 
+    Ok((stream, wire, msg_buf))
+}
+
+/// Pass the terminal through to a session's daemon until one side ends.
+pub fn attach_as(session: &SessionInfo, stream: UnixStream, mode: Mode) -> Result<Ended> {
+    let managed = mode != Mode::Interactive;
+    // Check if we have a terminal
+    if !io::stdin().is_tty() {
+        anyhow::bail!("stdin is not a terminal - cannot attach to session");
+    }
+
+    let (mut stream, wire, msg_buf) = match handshake(session, stream) {
+        Ok(attached) => attached,
+        // Another client can attach before the daemon has read this one's greeting.
+        Err(_) if managed && displaced(session) => return Ok(Ended::Displaced),
+        Err(e) => return Err(e),
+    };
+
     // Clear timeout and switch to non-blocking for main loop
     stream.set_read_timeout(None)?;
     stream.set_nonblocking(true)?;
 
-    // Clear screen and move cursor to top-left before showing session content
-    execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
+    if !managed {
+        // Clear screen and move cursor to top-left before showing session content
+        execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
 
-    // Welcome banner (cooked mode — survives at the top of the cleared screen
-    // until program output scrolls over it).
-    status(&format!(
-        "attached to '{}' · pid {}",
-        session.name, session.pid
-    ));
-    status_dim("detach with Ctrl+a d  ·  kill with Ctrl+a k");
+        // Welcome banner (cooked mode — survives at the top of the cleared screen
+        // until program output scrolls over it).
+        status(&format!(
+            "attached to '{}' · pid {}",
+            session.name, session.pid
+        ));
+        status_dim("detach with Ctrl+a d  ·  kill with Ctrl+a k");
+    }
+
+    if mode == Mode::ManagedNew {
+        terminal::write_stdout(USABLE_TERMINAL)?;
+    }
 
     // Enter raw mode
     let raw_guard = RawModeGuard::enter()?;
@@ -120,6 +218,9 @@ pub fn attach(session: &SessionInfo) -> Result<()> {
     // surface it cleanly after dropping raw mode.
     let mut protocol_error: Option<String> = None;
 
+    // Set while a managed client's history replays.
+    let mut replay: Option<ReplayFilter> = None;
+
     // Get file descriptors for polling
     let stdin_fd = 0i32;
     let socket_fd = stream.as_raw_fd();
@@ -129,7 +230,7 @@ pub fn attach(session: &SessionInfo) -> Result<()> {
         if resize_flag.swap(false, Ordering::SeqCst) {
             if let Ok((cols, rows)) = terminal::get_size() {
                 let msg = ClientMessage::Resize { cols, rows };
-                if let Ok(encoded) = encode_message(&msg) {
+                if let Ok(encoded) = encode_for(wire, &msg) {
                     let _ = stream.write_all(&encoded);
                 }
             }
@@ -172,6 +273,9 @@ pub fn attach(session: &SessionInfo) -> Result<()> {
             if n == 0 {
                 // EOF on stdin
                 break;
+            } else if n > 0 && managed {
+                let msg = ClientMessage::Input(input_buf[..n as usize].to_vec());
+                write_message(&mut stream, &encode_for(wire, &msg)?)?;
             } else if n > 0 {
                 let data = &input_buf[..n as usize];
 
@@ -188,14 +292,14 @@ pub fn attach(session: &SessionInfo) -> Result<()> {
                             b'd' | b'D' => {
                                 // Detach!
                                 let msg = ClientMessage::Detach;
-                                if let Ok(encoded) = encode_message(&msg) {
+                                if let Ok(encoded) = encode_for(wire, &msg) {
                                     let _ = stream.write_all(&encoded);
                                 }
                                 // Drop raw mode before printing so the banner reflows cleanly.
                                 exit_raw(raw_guard);
                                 status(&format!("detached from '{}'", session.name));
                                 status_dim(&format!("reattach: keep-running {}", session.name));
-                                return Ok(());
+                                return Ok(Ended::Detached);
                             }
                             b'k' | b'K' => {
                                 // Kill session!
@@ -204,19 +308,19 @@ pub fn attach(session: &SessionInfo) -> Result<()> {
                                 }
                                 exit_raw(raw_guard);
                                 status(&format!("killed '{}'", session.name));
-                                return Ok(());
+                                return Ok(Ended::Over);
                             }
                             CTRL_A => {
                                 // Double Ctrl+a - send a literal Ctrl+a
                                 let msg = ClientMessage::Input(vec![CTRL_A]);
-                                if let Ok(encoded) = encode_message(&msg) {
+                                if let Ok(encoded) = encode_for(wire, &msg) {
                                     let _ = stream.write_all(&encoded);
                                 }
                             }
                             _ => {
                                 // Not a command, send the Ctrl+a we held back, plus this byte
                                 let msg = ClientMessage::Input(vec![CTRL_A, byte]);
-                                if let Ok(encoded) = encode_message(&msg) {
+                                if let Ok(encoded) = encode_for(wire, &msg) {
                                     let _ = stream.write_all(&encoded);
                                 }
                             }
@@ -231,7 +335,7 @@ pub fn attach(session: &SessionInfo) -> Result<()> {
                         // Send batch of regular bytes as a single message
                         if i > start {
                             let msg = ClientMessage::Input(data[start..i].to_vec());
-                            if let Ok(encoded) = encode_message(&msg) {
+                            if let Ok(encoded) = encode_for(wire, &msg) {
                                 let _ = stream.write_all(&encoded);
                             }
                         }
@@ -276,8 +380,22 @@ pub fn attach(session: &SessionInfo) -> Result<()> {
                     daemon_msg_buf.drain(0..consumed);
 
                     match msg {
-                        DaemonMessage::Output(data) => {
-                            terminal::write_stdout(&data)?;
+                        DaemonMessage::Output(data) => match &mut replay {
+                            Some(filter) => terminal::write_stdout(&filter.feed(&data))?,
+                            None => terminal::write_stdout(&data)?,
+                        },
+                        DaemonMessage::ReplayStart | DaemonMessage::ReplayEnd
+                            if mode == Mode::ManagedNew => {}
+                        DaemonMessage::ReplayStart if managed => {
+                            terminal::write_stdout(FRESH_TERMINAL)?;
+                            replay = Some(ReplayFilter::new());
+                        }
+                        // The history left the cursor shown or hidden as the program
+                        // wants it, so a managed client leaves it alone.
+                        DaemonMessage::ReplayEnd if managed => {
+                            if let Some(mut filter) = replay.take() {
+                                terminal::write_stdout(&filter.finish())?;
+                            }
                         }
                         DaemonMessage::ReplayStart => {
                             // Hide cursor during replay to reduce visual noise
@@ -293,12 +411,15 @@ pub fn attach(session: &SessionInfo) -> Result<()> {
                                 Some(c) => status(&format!("process exited with code {}", c)),
                                 None => status("process terminated by signal"),
                             }
-                            return Ok(());
+                            return Ok(Ended::Over);
                         }
                         DaemonMessage::Error(e) => {
                             exit_raw(raw_guard);
+                            if managed {
+                                anyhow::bail!("daemon error: {}", e);
+                            }
                             status(&format!("daemon error: {}", e));
-                            return Ok(());
+                            return Ok(Ended::Over);
                         }
                         DaemonMessage::Attached => {
                             // Already handled
@@ -316,40 +437,81 @@ pub fn attach(session: &SessionInfo) -> Result<()> {
         // Now that we've processed all buffered messages, handle EOF/hangup
         if let Some(e) = protocol_error.take() {
             exit_raw(raw_guard);
+            if managed {
+                anyhow::bail!("protocol error: {}", e);
+            }
             status(&format!("protocol error: {}", e));
-            return Ok(());
+            return Ok(Ended::Over);
         }
         if socket_eof {
             exit_raw(raw_guard);
+            if managed && displaced(session) {
+                return Ok(Ended::Displaced);
+            }
             status("session ended");
-            break;
+            return Ok(Ended::Over);
         }
     }
 
+    Ok(Ended::Detached)
+}
+
+/// Write a whole message to the daemon's socket, which is non-blocking: part of a
+/// message would leave the daemon unable to read anything after it.
+fn write_message(stream: &mut UnixStream, mut bytes: &[u8]) -> Result<()> {
+    while !bytes.is_empty() {
+        match stream.write(bytes) {
+            Ok(0) => anyhow::bail!("the session daemon stopped reading"),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let mut fd = libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                unsafe { libc::poll(&mut fd, 1, 1000) };
+            }
+            // The daemon hung up. What it had to say is still to be read, and its end
+            // of file ends the loop.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(())
+            }
+            Err(e) => return Err(e).context("Failed to write to session daemon"),
+        }
+    }
     Ok(())
 }
 
 /// Start a new session and immediately attach to it
 pub fn run_and_attach(name: &str, command: &[String]) -> Result<()> {
+    // Don't print a banner here — `attach()` clears the screen before printing
+    // its own welcome banner, so anything we print would be wallpapered over.
+    attach(&start(name, command)?)
+}
+
+/// Start a new session, and wait until it can be attached to.
+pub fn start(name: &str, command: &[String]) -> Result<SessionInfo> {
     // Start the daemon
     crate::daemon::start_daemon(name.to_string(), command.to_vec())?;
 
     // Poll for the daemon to register itself + bind its socket. Replaces a
     // fixed 100ms sleep that could race on slower machines.
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let session = loop {
+    loop {
         if let Some(s) = session::load_session(name)? {
             if std::path::Path::new(&s.socket_path).exists() {
-                break s;
+                return Ok(s);
             }
         }
         if std::time::Instant::now() >= deadline {
             anyhow::bail!("session daemon failed to start within 2s");
         }
         std::thread::sleep(Duration::from_millis(20));
-    };
-
-    // Don't print a banner here — `attach()` clears the screen before printing
-    // its own welcome banner, so anything we print would be wallpapered over.
-    attach(&session)
+    }
 }
